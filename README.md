@@ -289,8 +289,10 @@ POWER TOYS:
       --suggest            show similar tags when adding bookmarks
       --tacit              reduce verbosity, skip some confirmations
       --nostdin            do not wait for input (must be first arg)
-      --threads N          max network connections in full refresh
+      --threads N          max network connections in full refresh/check
                            default N=4, min N=1, max N=10
+      --dead               report unreachable bookmark URLs
+      --vacuum             reclaim unused database space
       -V                   check latest upstream version available
       -g, --debug          show debug information and verbose logs
 

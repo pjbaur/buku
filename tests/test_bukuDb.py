@@ -723,6 +723,27 @@ class TestBukuDb(unittest.TestCase):
         # assert table has been dropped
         assert self.bdb.get_rec_by_id(0) is None
 
+    def test_replace_tag_escapes_like_wildcards(self):
+        # _ and % in a tag must not act as SQL LIKE wildcards in the
+        # replace_tag SELECT, or unrelated rows report "Index N updated" (see #920)
+        import io
+        from contextlib import redirect_stdout
+
+        for url, title, tags in [
+            ["https://a.example/1", "1", "a_b"],
+            ["https://a.example/2", "2", "a%b"],
+            ["https://a.example/3", "3", "axb"],
+            ["https://a.example/4", "4", "a1b"],
+        ]:
+            _add_rec(self.bdb, url, title_in=title, tags_in=tags)
+
+        out = io.StringIO()
+        with mock.patch("builtins.input", return_value="y"), redirect_stdout(out):
+            self.bdb.replace_tag("a_b", ["replaced"])
+        self.assertEqual(out.getvalue().strip(), "Index 1 updated")
+        self.assertEqual(_tagset(self.bdb.get_rec_by_id(1).tags_raw), {"replaced"})
+        self.assertEqual(_tagset(self.bdb.get_rec_by_id(3).tags_raw), {"axb"})
+
     def test_replace_tag(self):
         indices = []
         for bookmark in self.bookmarks:
@@ -784,6 +805,87 @@ class TestBukuDb(unittest.TestCase):
 
     # def test_import_bookmark(self):
     # self.fail()
+
+
+def test_importdb_skips_tags_of_rejected_bookmarks(bukuDb, monkeypatch):
+    """Tags of an entry rejected by add_rec (e.g. empty URL) must not be
+    appended to any existing bookmark (see issue #930)."""
+    import buku
+
+    bdb = bukuDb(chatty=False)
+    bdb.add_rec('http://one.example', 'one', parse_tags(['keep']), fetch=False)
+    bdb.add_rec('http://two.example', 'two', parse_tags(['keep']), fetch=False)
+
+    with NamedTemporaryFile(suffix='.html', delete=False, mode='w') as infp:
+        infp.write('<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>'
+                   '<DT><A HREF="" TAGS="junk,evil">broken</A>'
+                   '</DL><p>')
+        import_file = infp.name
+
+    read_in_calls = []
+    monkeypatch.setattr(buku, 'read_in', lambda msg: read_in_calls.append(msg) or 'y')
+
+    assert bdb.importdb(import_file, tacit=True)
+    os.remove(import_file)
+
+    # the rejected entry is skipped: no prompt, no tag appended to any record
+    assert not read_in_calls
+    assert [x.tags_raw for x in bdb.get_rec_all()] == [parse_tags(['keep'])] * 2
+
+
+def test_importdb_appends_tags_to_existing_bookmarks(bukuDb):
+    """Tags of an entry whose URL already exists in the DB are appended to
+    the existing bookmark (unchanged behaviour)."""
+
+    bdb = bukuDb(chatty=False)
+    bdb.add_rec('http://one.example', 'one', parse_tags(['keep']), fetch=False)
+
+    with NamedTemporaryFile(suffix='.html', delete=False, mode='w') as infp:
+        infp.write('<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>'
+                   '<DT><A HREF="http://one.example" TAGS="fromimport">dup</A>'
+                   '</DL><p>')
+        import_file = infp.name
+
+    assert bdb.importdb(import_file, tacit=True)
+    os.remove(import_file)
+
+    recs = bdb.get_rec_all()
+    assert len(recs) == 1
+    assert recs[0].tags_raw == parse_tags(['keep,fromimport'])
+
+
+def test_importdb_appends_tags_to_bookmark_with_id_zero(bukuDb, monkeypatch):
+    bdb = bukuDb(chatty=False)
+    bdb.add_rec('http://one.example', 'one', parse_tags(['keep']), fetch=False)
+    bdb.cur.execute('UPDATE bookmarks SET id = 0 WHERE url = ?', ('http://one.example',))
+    bdb.conn.commit()
+    monkeypatch.setattr('builtins.input', lambda *_: 'y')
+
+    with NamedTemporaryFile(suffix='.html', delete=False, mode='w') as infp:
+        infp.write('<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>'
+                   '<DT><A HREF="http://one.example" TAGS="fromimport">dup</A>'
+                   '</DL><p>')
+        import_file = infp.name
+
+    assert bdb.importdb(import_file, tacit=True)
+    os.remove(import_file)
+
+    recs = bdb.get_rec_all()
+    assert len(recs) == 1
+    assert recs[0].id == 0
+    assert recs[0].tags_raw == parse_tags(['keep,fromimport'])
+
+
+def test_add_rec_rejects_duplicate_with_id_zero(bukuDb):
+    bdb = bukuDb(chatty=False)
+    url = 'http://one.example'
+    bdb.add_rec(url, 'one', fetch=False)
+    bdb.cur.execute('UPDATE bookmarks SET id = 0 WHERE url = ?', (url,))
+    bdb.conn.commit()
+
+    assert bdb.get_rec_id(url) == 0
+    assert bdb.add_rec(url, 'duplicate', fetch=False) is None
+    assert len(bdb.get_rec_all()) == 1
 
 
 @pytest.mark.parametrize('status', [None, 200, 302, 308, 404, 500])
@@ -892,7 +994,7 @@ def test_update_rec_fetch(bukuDb, caplog, url_in, title_in, tags_in, url_redirec
     # for the URL override
     custom_url = {'fetch_status': 200, 'title': 'Fetched Title', 'desc': 'Fetched description.'}
 
-    def custom_fetch(url, http_head=False):
+    def custom_fetch(url, http_head=False, permit_ip=True):
         data = dict(urls.get(url, custom_url))
         _url = data.pop('url', url)
         return FetchResult(url_in or _url, **data)
@@ -1161,6 +1263,36 @@ def test_refreshdb(refreshdb_fixture, title_in, exp_res):
     assert from_db[2] == exp_res, "from_db: {}".format(from_db)
 
 
+def test_check_unreachable(refreshdb_fixture):
+    bdb = refreshdb_fixture
+    urls = [
+        'https://not-found.example',
+        'https://offline.example',
+        'https://malformed.example',
+        'https://available.example',
+    ]
+    for url in urls:
+        _add_rec(bdb, url)
+    before = bdb.get_rec_all()
+    responses = {
+        urls[0]: FetchResult(urls[0], fetch_status=404),
+        urls[1]: FetchResult(urls[1]),
+        urls[2]: FetchResult(urls[2], bad=True),
+        urls[3]: FetchResult(urls[3], fetch_status=200),
+    }
+
+    with mock.patch('buku.fetch_data', side_effect=lambda url, **kwargs: responses[url]) as fetch:
+        unreachable = bdb.check_unreachable(threads=2)
+
+    assert unreachable == [
+        (1, urls[0], 'HTTP 404'),
+        (2, urls[1], 'Network error'),
+        (3, urls[2], 'Malformed URL'),
+    ]
+    assert fetch.call_count == len(urls)
+    assert bdb.get_rec_all() == before
+
+
 @pytest.fixture
 def test_print_caplog(caplog):
     caplog.handler.records.clear()
@@ -1231,6 +1363,29 @@ def test_list_tags(capsys, bukuDb):
     assert err == ""
 
 
+@pytest.mark.parametrize('keyword, expected', [('50%', [1]), ('a_b', [2]), ('%', [1]), ('_', [2]), ('`', [3])])
+def test_searchdb_deep_treats_like_wildcards_literally(bukuDb, keyword, expected):
+    bdb = bukuDb()
+    _add_rec(bdb, "http://one.com", "50% off", parse_tags(["x"]), "")
+    _add_rec(bdb, "http://two.com", "a_b", parse_tags(["x"]), "")
+    _add_rec(bdb, "http://three.com", "back`tick", parse_tags(["x"]), "")
+    _add_rec(bdb, "http://four.com", "500 axb", parse_tags(["x"]), "")
+
+    assert [r.id for r in bdb.searchdb([keyword], deep=True)] == expected
+
+
+@pytest.mark.parametrize('tags, expected', [('a_b', {1}), ('50%', {3}), ('a_b,axb', {1, 2}), ('b + c', {4})])
+def test_search_by_tag_treats_like_wildcards_literally(bukuDb, tags, expected):
+    bdb = bukuDb()
+    _add_rec(bdb, "http://one.com", "", parse_tags(["a_b"]), "")
+    _add_rec(bdb, "http://two.com", "", parse_tags(["axb"]), "")
+    _add_rec(bdb, "http://three.com", "", parse_tags(["50%"]), "")
+    _add_rec(bdb, "http://four.com", "", parse_tags(["b,c"]), "")
+    _add_rec(bdb, "http://five.com", "", parse_tags(["500"]), "")
+
+    assert {r.id for r in bdb.search_by_tag(tags)} == expected
+
+
 def test_compactdb(bukuDb):
     bdb = bukuDb()
 
@@ -1260,6 +1415,19 @@ def test_compactdb(bukuDb):
         0,
     )
     assert bdb.get_rec_by_id(3) is None
+
+
+def test_vacuum_is_explicit(bukuDb):
+    bdb = bukuDb()
+    _add_rec(bdb, *TEST_BOOKMARKS[0])
+    statements = []
+    bdb.conn.set_trace_callback(statements.append)
+
+    assert bdb.delete_rec(1, chatty=False)
+    assert not any(statement.strip().upper() == "VACUUM" for statement in statements)
+
+    bdb.vacuum()
+    assert sum(statement.strip().upper() == "VACUUM" for statement in statements) == 1
 
 
 @pytest.mark.vcr()
@@ -1925,20 +2093,21 @@ def test_search_tokens(bukuDb, keyword, params, expected):
      [r'foo, bar?, , baz']*4, 'metadata REGEXP ? OR url REGEXP ? OR desc REGEXP ? OR tags REGEXP ?'),
     (False, [], [], ''),
     (False, [('desc', False, 'foo, bar?, , baz')], [r'\bfoo,\ bar\?,\ ,\ baz\b'], 'desc REGEXP ?'),
-    (False, [('desc', True, 'foo, bar?, , baz')], ['foo, bar?, , baz'], "desc LIKE ('%' || ? || '%')"),
+    (False, [('desc', True, 'foo, bar?, , baz')], ['foo, bar?, , baz'], "desc LIKE ('%' || ? || '%') ESCAPE '`'"),
     (False, [('tags', False, 'bar?', 'baz', 'foo')], [r',bar\?,', r',baz,', r',foo,'],
      '(tags REGEXP ? AND tags REGEXP ? AND tags REGEXP ?)'),
     (False, [('tags', True, 'bar?', 'baz', 'foo')], ['bar?', 'baz', 'foo'],
-     "(tags LIKE ('%' || ? || '%') AND tags LIKE ('%' || ? || '%') AND tags LIKE ('%' || ? || '%'))"),
+     "(tags LIKE ('%' || ? || '%') ESCAPE '`' AND tags LIKE ('%' || ? || '%') ESCAPE '`' AND tags LIKE ('%' || ? || '%') ESCAPE '`')"),
     (False, [('metadata', False, 'foo, bar?, , baz'), ('url', False, 'foo, bar?, , baz'),
              ('desc', False, 'foo, bar?, , baz'), ('tags', False, 'bar?', 'baz', 'foo')],
      [r'\bfoo,\ bar\?,\ ,\ baz\b']*3 + [r',bar\?,', r',baz,', r',foo,'],
      'metadata REGEXP ? OR url REGEXP ? OR desc REGEXP ? OR (tags REGEXP ? AND tags REGEXP ? AND tags REGEXP ?)'),
+    (False, [('desc', True, '50%_`off')], ['50`%`_``off'], "desc LIKE ('%' || ? || '%') ESCAPE '`'"),
     (False, [('metadata', True, 'foo, bar?, , baz'), ('url', True, 'foo, bar?, , baz'),
              ('desc', True, 'foo, bar?, , baz'), ('tags', True, 'bar?', 'baz', 'foo')],
      ['foo, bar?, , baz']*3 + ['bar?', 'baz', 'foo'],
-     "metadata LIKE ('%' || ? || '%') OR url LIKE ('%' || ? || '%') OR desc LIKE ('%' || ? || '%')"
-     " OR (tags LIKE ('%' || ? || '%') AND tags LIKE ('%' || ? || '%') AND tags LIKE ('%' || ? || '%'))"),
+     "metadata LIKE ('%' || ? || '%') ESCAPE '`' OR url LIKE ('%' || ? || '%') ESCAPE '`' OR desc LIKE ('%' || ? || '%') ESCAPE '`'"
+     " OR (tags LIKE ('%' || ? || '%') ESCAPE '`' AND tags LIKE ('%' || ? || '%') ESCAPE '`' AND tags LIKE ('%' || ? || '%') ESCAPE '`')"),
 ])
 def test_search_clause(bukuDb, regex, tokens, args, clauses):
     assert bukuDb()._search_clause(tokens, regex=regex) == (clauses, args)
@@ -1967,15 +2136,29 @@ def test_searchdb(bukuDb, keywords, params, expected):
     assert [x.url for x in bdb.searchdb(keywords, **params)] == expected
 
 
-@pytest.mark.parametrize('keyword_results, stag_results, exp_res', [
-    ([], [], []),
-    (["item1"], ["item1", "item2"], ["item1"]),
-    (["item2"], ["item1"], []),
-])
-def test_search_keywords_and_filter_by_tags(bukuDb, keyword_results, stag_results, exp_res):
-    with mock.patch('buku.BukuDb.searchdb', return_value=keyword_results):
-        with mock.patch('buku.BukuDb.search_by_tag', return_value=stag_results):
-            assert exp_res == bukuDb().search_keywords_and_filter_by_tags(['keywords'], stag=['stag'])
+def test_search_keywords_and_filter_by_tags(bukuDb):
+    bdb = bukuDb()
+    for url, title, tags in [
+        ('https://one.example', 'Common alpha', 'alpha,red'),
+        ('https://two.example', 'Common beta', 'beta,blue'),
+        ('https://three.example', 'Common skip', 'alpha,skip'),
+        ('https://four.example', 'Other alpha', 'alpha,red'),
+    ]:
+        _add_rec(bdb, url, title, parse_tags([tags]), '')
+
+    statements = []
+    bdb.conn.set_trace_callback(statements.append)
+    results = bdb.search_keywords_and_filter_by_tags(
+        ['Common'], stag=['alpha, beta'], without=['skip'])
+    assert [record.id for record in results] == [1, 2]
+    assert sum(statement.lstrip().upper().startswith('SELECT') for statement in statements) == 1
+
+    statements.clear()
+    results = bdb.search_keywords_and_filter_by_tags(
+        ['Common'], all_keywords=True, stag=['alpha + red'])
+    assert [record.id for record in results] == [1]
+    assert sum(statement.lstrip().upper().startswith('SELECT') for statement in statements) == 1
+    assert bdb.search_keywords_and_filter_by_tags(['Common'], stag=['']) == []
 
 
 @pytest.mark.parametrize('search_results, exclude_results, exp_res', [
@@ -2121,6 +2304,56 @@ def normalize_range(db_len, low, high):
             n_high, n_low = n_low, n_high
 
     return (n_low, n_high)
+
+
+def test_read_in_returns_none_on_eof(capsys):
+    from buku import read_in
+
+    with mock.patch('builtins.input', side_effect=EOFError):
+        assert read_in('Proceed? (y/n): ') is None
+
+    # decline silently: a closed stdin (e.g. a pipe) must not leak stray
+    # newlines into stdout
+    assert capsys.readouterr().out == ''
+
+
+def test_update_all_prompt_eof(bukuDb):
+    """The update-all confirmation must decline gracefully on closed stdin (issue #937)."""
+    bdb = bukuDb()
+    _add_rec(bdb, 'http://example.com', 'title', '', '')
+
+    with mock.patch('builtins.input', side_effect=EOFError):
+        assert bdb.update_rec([], title_in='new title') is False
+
+    assert bdb.get_rec_by_id(1).title == 'title'
+
+
+def test_delete_range_prompt_eof(bukuDb):
+    """The range-delete confirmation must decline gracefully on closed stdin (issue #937)."""
+    bdb = bukuDb(chatty=True)
+    _add_rec(bdb, 'http://one.example', 'title1', '', '')
+    _add_rec(bdb, 'http://two.example', 'title2', '', '')
+
+    with mock.patch('builtins.input', side_effect=EOFError):
+        assert bdb.delete_rec(0, 1, 2, is_range=True) is False
+
+    assert bdb.get_rec_by_id(1).url == 'http://one.example'
+    assert bdb.get_rec_by_id(2).url == 'http://two.example'
+
+
+def test_importdb_prompt_eof(tmpdir, bukuDb):
+    """Import prompts must fall back to their default answers on closed stdin (issue #937)."""
+    bdb = bukuDb()
+    md_file = tmpdir.mkdir('import').join('import.md')
+    md_file.write('- [title](http://example.com)\n')
+
+    with mock.patch('builtins.input', side_effect=EOFError):
+        assert bdb.importdb(md_file.strpath) is True
+
+    rec = bdb.get_rec_by_id(1)
+    assert rec.url == 'http://example.com'
+    assert rec.title == 'title'
+    assert rec.tags_raw == ','  # no auto-generated tag added
 
 
 if __name__ == "__main__":

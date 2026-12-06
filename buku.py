@@ -380,6 +380,21 @@ class SortKey:
         return ('+' if self.ascending else '-') + repr(self.value)
 
 
+class DbFile(NamedTuple):  # field order determines natural sorting order
+    name: str
+    dir: Optional[str]
+    file: str
+    is_current: bool = False
+
+    @property
+    def path(self) -> str:
+        return self.dir and os.path.join(self.dir, self.file)
+
+    @staticmethod
+    def make(file, dir=None, name=None, is_current=False) -> DbFile:
+        return DbFile(file=file, dir=dir, is_current=is_current, name=name or file.removesuffix('.db'))
+
+
 class FetchResult(NamedTuple):
     url: str                            # resulting URL after following PERMANENT redirects
     title: str = ''
@@ -472,6 +487,7 @@ class BukuDb:
         self.chatty = chatty
         self.colorize = colorize
         self.conn, self.cur = BukuDb.initdb(dbfile, self.chatty)
+        self._is_closed = False
         self.lock = threading.RLock()  # repeatable lock, only blocks *concurrent* access
         self._to_export = None  # type: Optional[Dict[str, str | BookmarkVar]]
         self._to_delete = None  # type: Optional[int | Sequence[int] | Set[int] | range]
@@ -584,8 +600,16 @@ class BukuDb:
         return next(path for _, name, path in self.conn.execute('PRAGMA database_list') if name == 'main')
 
     @property
+    def db_dir_and_file(self) -> tuple[str, str]:
+        return os.path.split(self.dbfile)
+
+    @property
     def dbname(self) -> str:
         return os.path.basename(self.dbfile).removesuffix('.db')
+
+    @property
+    def is_closed(self) -> bool:
+        return self._is_closed
 
     def _fetch(self, query: str, *args, lock: bool = True) -> List[BookmarkVar]:
         if not lock:
@@ -750,6 +774,12 @@ class BukuDb:
         with self.lock:
             return self.get_max_id(lock=False)
 
+    def vacuum(self):
+        """Reclaim unused database space."""
+        with self.lock:
+            self.conn.commit()
+            self.cur.execute('VACUUM')
+
     def reorder(self, order: List[str], *, ignore_case=True):
         """Change indices of all records in DB to match the specified order.
 
@@ -761,12 +791,20 @@ class BukuDb:
             Whether to ignore case when applying order (True by default).
         """
         with self.lock:
-            sorted_urls = [x.url for x in self.get_rec_all(lock=False, order=order, ignore_case=ignore_case)]
+            sorted_records = self.get_rec_all(lock=False, order=order, ignore_case=ignore_case)
+            if not sorted_records:
+                return
+
+            self.cur.execute('CREATE TEMP TABLE IF NOT EXISTS _buku_reorder_map ('
+                             'old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL)')
+            self.cur.execute('DELETE FROM _buku_reorder_map')
+            self.cur.executemany('INSERT INTO _buku_reorder_map(old_id, new_id) VALUES (?, ?)',
+                                 [(record.id, new_id) for new_id, record in enumerate(sorted_records, start=1)])
             self.cur.execute('UPDATE bookmarks SET id = -id')
-            for idx, url in enumerate(sorted_urls, start=1):
-                self.cur.execute('UPDATE bookmarks SET id = ? WHERE url = ?', (idx, url))
+            self.cur.execute('UPDATE bookmarks SET id = ('
+                             'SELECT new_id FROM _buku_reorder_map WHERE old_id = -bookmarks.id)')
+            self.cur.execute('DROP TABLE _buku_reorder_map')
             self.conn.commit()
-            self.cur.execute('VACUUM')
 
     def add_rec(
             self,
@@ -782,7 +820,8 @@ class BukuDb:
             tag_error: bool | str = False,
             del_error: Optional[IntSet] = None,
             tags_fetch: bool = True,
-            tags_except: Optional[str] = None) -> int:
+            tags_except: Optional[str] = None,
+            permit_ip: bool = True) -> int:
         """Add a new bookmark.
 
         Parameters
@@ -817,6 +856,8 @@ class BukuDb:
         del_error : int{} | range, optional
             Do not add the bookmark if HTTP response status is in the given set or range.
             Also prevents the bookmark from being added on a network error.
+        permit_ip : bool
+            Determines whether IPs are permitted as hostnames (True by default).
 
         Returns
         -------
@@ -831,13 +872,13 @@ class BukuDb:
 
         # Ensure that the URL does not exist in DB already
         id = self.get_rec_id(url)
-        if id:
+        if id is not None:
             LOGERR('URL [%s] already exists at index %d', url, id)
             return None
 
         if fetch:
             # Fetch data
-            result = fetch_data(url)
+            result = fetch_data(url, permit_ip=permit_ip)
             if result.bad:
                 print('Malformed URL\n')
             elif result.mime:
@@ -1024,7 +1065,8 @@ class BukuDb:
             tag_error: bool | str = False,
             del_error: Optional[IntSet] = None,
             export_on: Optional[IntSet] = None,
-            retain_order: bool = False) -> bool:
+            retain_order: bool = False,
+            permit_ip: bool = True) -> bool:
         """Update an existing record at (each) index.
 
         Update all records if index is 0 or empty, and url is not specified.
@@ -1065,6 +1107,8 @@ class BukuDb:
         retain_order : bool
             If True, bookmark deletion will not result in their order being changed
             (multiple indices will be updated instead).
+        permit_ip : bool
+            Determines whether IPs are permitted as hostnames (True by default).
 
         Returns
         -------
@@ -1120,7 +1164,7 @@ class BukuDb:
         if url and title_in is None:
             network_test = False
             _url = url or self.get_rec_by_id(index).url
-            result = fetch_data(_url)
+            result = fetch_data(_url, permit_ip=permit_ip)
             if result.bad:
                 print('Malformed URL')
             elif result.mime:
@@ -1239,7 +1283,8 @@ class BukuDb:
             custom_url: Optional[str] = None,
             custom_tags: Optional[str] = None,
             delay_delete: bool = False,
-            retain_order: bool = False) -> bool:
+            retain_order: bool = False,
+            permit_ip: bool = True) -> bool:
         """Refresh ALL (or specified) records in the database.
 
         Fetch title for each bookmark from the web and update the records.
@@ -1281,6 +1326,8 @@ class BukuDb:
         retain_order : bool
             If True, bookmark deletion will not result in their order being changed
             (multiple indices will be updated instead).
+        permit_ip : bool
+            Determines whether IPs are permitted as hostnames (True by default).
 
         Returns
         -------
@@ -1359,7 +1406,7 @@ class BukuDb:
                     else:
                         break
 
-                result = fetch_data(custom_url or url, http_head=(flags & FLAG_IMMUTABLE) > 0)
+                result = fetch_data(custom_url or url, permit_ip=permit_ip, http_head=(flags & FLAG_IMMUTABLE) > 0)
                 _count += 1
 
                 with cond:
@@ -1470,8 +1517,54 @@ class BukuDb:
                 for id in sorted(set(self._to_delete), reverse=True):
                     self.delete_rec(id, delay_commit=True, chatty=False, retain_order=retain_order)
                 self.conn.commit()
-                self.cur.execute('VACUUM')
         self._to_delete = None
+
+    def check_unreachable(self, threads: int = 4, permit_ip: bool = True) -> List[Tuple[int, str, str]]:
+        """Return bookmarks with malformed URLs, network failures, or HTTP errors."""
+
+        if threads < 1:
+            raise ValueError('threads must be positive')
+
+        with self.lock:
+            self.cur.execute('SELECT id, url, flags FROM bookmarks ORDER BY id ASC')
+            resultset = self.cur.fetchall()
+
+        if not resultset:
+            return []
+
+        if not MYHEADERS:
+            gen_headers()
+
+        unreachable = []
+        work_lock = threading.Lock()
+
+        def check():
+            while True:
+                with work_lock:
+                    if not resultset:
+                        return
+                    index, url, flags = resultset.pop()
+
+                result = fetch_data(url, permit_ip=permit_ip, http_head=(flags & FLAG_IMMUTABLE) > 0)
+                if result.bad:
+                    reason = 'Malformed URL'
+                elif result.fetch_status is None:
+                    reason = 'Network error'
+                elif result.fetch_status >= 400:
+                    reason = f'HTTP {result.fetch_status}'
+                else:
+                    continue
+
+                with work_lock:
+                    unreachable.append((index, url, reason))
+
+        workers = [threading.Thread(target=check) for _ in range(min(threads, len(resultset)))]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+
+        return sorted(unreachable)
 
     def edit_update_rec(self, index, immutable=None):
         """Edit in editor and update a record.
@@ -1596,7 +1689,8 @@ class BukuDb:
                 _clauses = []
                 for param in params:
                     if deep:
-                        _clauses += [field + " LIKE ('%' || ? || '%')"]
+                        _clauses += [field + " LIKE ('%' || ? || '%') ESCAPE '`'"]
+                        param = like_escape(param)
                     else:
                         _clauses += [field + ' REGEXP ?']
                         param = border(field, param[0]) + re.escape(param) + border(field, param[-1])
@@ -1612,6 +1706,8 @@ class BukuDb:
             regex: bool = False,
             markers: bool = False,
             order: List[str] = ['+id'],
+            _where_clauses: Optional[List[str]] = None,
+            _where_args: Optional[List[str]] = None,
     ) -> List[BookmarkVar]:
         """Search DB for entries where tags, URL, or title fields match keywords.
 
@@ -1650,27 +1746,34 @@ class BukuDb:
         if not qargs:
             return []
 
+        _where_clauses = _where_clauses or []
+        _where_args = _where_args or []
+        extra_where = ''.join(f' AND ({clause})' for clause in _where_clauses)
+
         _count = lambda x: f'CASE WHEN {x} THEN 1 ELSE 0 END'
         if regex:
             query = ('SELECT id, url, metadata, tags, desc, flags\nFROM (SELECT *, (' +
                      '\n    + '.join(map(_count, clauses)) +
-                     f') AS score\n  FROM bookmarks WHERE score > 0 ORDER BY score DESC, {_order})')
+                     f') AS score\n  FROM bookmarks WHERE score > 0{extra_where} ORDER BY score DESC, {_order})')
         elif all_keywords:
             if keywords == ['blank']:
-                qargs, query = [DELIM], "SELECT * FROM bookmarks WHERE metadata = '' OR tags = ?"
+                qargs, where = [DELIM], "metadata = '' OR tags = ?"
             elif keywords == ['immutable']:
-                qargs, query = [], 'SELECT * FROM bookmarks WHERE flags & 1 == 1'
+                qargs, where = [], 'flags & 1 == 1'
             else:
-                query = 'SELECT id, url, metadata, tags, desc, flags FROM bookmarks WHERE ' + '\n  AND '.join(clauses)
-            query += f'\nORDER BY {_order}'
+                where = '\n  AND '.join(clauses)
+            if _where_clauses:
+                where = f'({where}){extra_where}'
+            query = f'SELECT * FROM bookmarks WHERE {where}\nORDER BY {_order}'
         elif not all_keywords:
             query = ('SELECT id, url, metadata, tags, desc, flags\nFROM (SELECT *, (' +
                      '\n    + '.join(map(_count, clauses)) +
-                     f') AS score\n  FROM bookmarks WHERE score > 0 ORDER BY score DESC, {_order})')
+                     f') AS score\n  FROM bookmarks WHERE score > 0{extra_where} ORDER BY score DESC, {_order})')
         else:
             LOGERR('Invalid search option')
             return []
 
+        qargs += _where_args
         LOGDBG('query: "%s", args: %s', query, qargs)
 
         try:
@@ -1716,15 +1819,16 @@ class BukuDb:
 
         if search_operator == 'AND':
             query = ('SELECT id, url, metadata, tags, desc, flags FROM bookmarks WHERE (' +
-                     f' {search_operator} '.join("tags LIKE '%' || ? || '%'" for tag in qargs) +
+                     f' {search_operator} '.join("tags LIKE '%' || ? || '%' ESCAPE '`'" for tag in qargs) +
                      ')' + ('' if not excluded_tags else ' AND tags NOT REGEXP ?') +
                      f' ORDER BY {_order}')
         else:
             query = ('SELECT id, url, metadata, tags, desc, flags FROM (SELECT *, ' +
-                     ' + '.join("CASE WHEN tags LIKE '%' || ? || '%' THEN 1 ELSE 0 END" for tag in qargs) +
+                     ' + '.join("CASE WHEN tags LIKE '%' || ? || '%' ESCAPE '`' THEN 1 ELSE 0 END" for tag in qargs) +
                      ' AS score FROM bookmarks WHERE score > 0' +
                      ('' if not excluded_tags else ' AND tags NOT REGEXP ?') +
                      f' ORDER BY score DESC, {_order})')
+        qargs = [like_escape(tag) for tag in qargs]
         if excluded_tags:
             qargs += [excluded_tags]
 
@@ -1772,9 +1876,43 @@ class BukuDb:
             List of search results.
         """
 
-        results = self.searchdb(keywords, all_keywords=all_keywords, deep=deep, regex=regex, markers=markers, order=order)
-        results = (results if not stag else filter_from(results, self.search_by_tag(''.join(stag))))
-        return self.exclude_results_from_search(results, without, deep=deep, markers=markers)
+        where_clauses, where_args = [], []
+        if stag:
+            tag_query = ''.join(stag)
+            if tag_query in ('', DELIM):
+                return []
+            tags, operator, excluded_tags = prep_tag_search(tag_query)
+            if operator is None:
+                LOGERR("Cannot use both '+' and ',' in same search")
+                return []
+
+            where_clauses.append(' {} '.format(operator).join(
+                "tags LIKE '%' || ? || '%' ESCAPE '`'" for _ in tags))
+            where_args.extend(like_escape(tag) for tag in tags)
+            if excluded_tags:
+                where_clauses.append('tags NOT REGEXP ?')
+                where_args.append(excluded_tags)
+
+        excluded_keywords = []
+        for keyword in without or []:
+            tokens = self._search_tokens(keyword, deep=deep, markers=markers)
+            clause, args = self._search_clause(tokens)
+            if clause and args:
+                excluded_keywords.append(f'({clause})')
+                where_args.extend(args)
+        if excluded_keywords:
+            where_clauses.append('NOT (' + ' OR '.join(excluded_keywords) + ')')
+
+        return self.searchdb(
+            keywords,
+            all_keywords=all_keywords,
+            deep=deep,
+            regex=regex,
+            markers=markers,
+            order=order,
+            _where_clauses=where_clauses,
+            _where_args=where_args,
+        )
 
     def exclude_results_from_search(self, search_results, without, deep=False, markers=False):
         """Excludes records that match keyword search using without parameters
@@ -1870,7 +2008,6 @@ class BukuDb:
                     msg = f'Index {max_id} moved to {index}'
                 if not delay_commit:
                     self.conn.commit()
-                    self.cur.execute('VACUUM')
             if self.chatty:
                 print(msg)
 
@@ -1992,7 +2129,7 @@ class BukuDb:
                         return False
 
                     if self.print_rec(0, low, high, True) is True:
-                        resp = input('Delete these bookmarks? (y/n): ')
+                        resp = read_in('Delete these bookmarks? (y/n): ')
                         if resp != 'y':
                             return False
 
@@ -2009,7 +2146,6 @@ class BukuDb:
                     self.compactdb(low, upto=high, delay_commit=True, retain_order=retain_order)
                     if not delay_commit:
                         self.conn.commit()
-                        self.cur.execute('VACUUM')
             except IndexError:
                 LOGERR('No matching index')
                 return False
@@ -2027,7 +2163,7 @@ class BukuDb:
                         return False
 
                     if self.print_rec(index) is True:
-                        resp = input('Delete this bookmark? (y/n): ')
+                        resp = read_in('Delete this bookmark? (y/n): ')
                         if resp != 'y':
                             return False
 
@@ -2039,7 +2175,6 @@ class BukuDb:
                         self.compactdb(index, delay_commit=True, retain_order=retain_order)
                         if not delay_commit:
                             self.conn.commit()
-                            self.cur.execute('VACUUM')
                     else:
                         LOGERR('No matching index %d', index)
                         return False
@@ -2088,7 +2223,6 @@ class BukuDb:
                 # Commit at every 200th removal, counting from the end
                 if pos % 200 == 0:
                     self.conn.commit()
-                    self.cur.execute('VACUUM')
 
         return True
 
@@ -2112,7 +2246,6 @@ class BukuDb:
                 self.cur.execute('DELETE FROM bookmarks')
                 if not delay_commit:
                     self.conn.commit()
-                    self.cur.execute('VACUUM')
             return True
         except Exception as e:
             LOGERR('delete_rec_all(): %s', e)
@@ -2403,8 +2536,8 @@ class BukuDb:
 
         # Update bookmarks with original tag
         with self.lock:
-            query = 'SELECT id, tags FROM bookmarks WHERE tags LIKE ?'
-            self.cur.execute(query, ('%' + orig + '%',))
+            query = "SELECT id, tags FROM bookmarks WHERE tags LIKE ? ESCAPE '`'"
+            self.cur.execute(query, ('%' + like_escape(orig) + '%',))
             results = self.cur.fetchall()
             if results:
                 query = 'UPDATE bookmarks SET tags = ? WHERE id = ?'
@@ -2927,12 +3060,12 @@ class BukuDb:
         ff_bm_db_paths = get_firefox_db_paths(*ff_folders, specified=firefox_profile)
 
         if self.chatty:
-            resp = input('Generate auto-tag (YYYYMonDD)? (y/n): ')
+            resp = read_in('Generate auto-tag (YYYYMonDD)? (y/n): ')
             if resp == 'y':
                 newtag = gen_auto_tag()
             else:
                 newtag = None
-            resp = input('Add parent folder names as tags? (y/n): ')
+            resp = read_in('Add parent folder names as tags? (y/n): ')
         else:
             newtag = None
             resp = 'y'
@@ -2951,7 +3084,7 @@ class BukuDb:
                     LOGDBG('Browser: %s, profile: %s, files: %s', name, profile, files)
                     if files:
                         if self.chatty:
-                            resp = input(f'Import bookmarks from {name}? (y/n): ')
+                            resp = read_in(f'Import bookmarks from {name}? (y/n): ')
                         if resp == 'y':
                             imported = False
                             for s in files:
@@ -2972,7 +3105,7 @@ class BukuDb:
                     if self.chatty:
                         profile = ('' if len(ff_bm_db_paths) < 2 else
                                    f' profile {name} [{idx}/{len(ff_bm_db_paths)}]')
-                        resp = input(f'Import bookmarks from Firefox{profile}? (y/n): ')
+                        resp = read_in(f'Import bookmarks from Firefox{profile}? (y/n): ')
                     if resp == 'y':
                         bookmarks_database = os.path.expanduser(ff_bm_db_path)
                         if not os.path.exists(bookmarks_database):
@@ -2986,7 +3119,7 @@ class BukuDb:
             try:
                 if os.path.isfile(os.path.expanduser(me_bm_db_path)):
                     if self.chatty:
-                        resp = input('Import bookmarks from microsoft edge? (y/n): ')
+                        resp = read_in('Import bookmarks from microsoft edge? (y/n): ')
                     if resp == 'y':
                         bookmarks_database = os.path.expanduser(me_bm_db_path)
                         if not os.path.exists(bookmarks_database):
@@ -3032,9 +3165,9 @@ class BukuDb:
         newtag = None
         append_tags_resp = 'y'
         if not tacit:
-            if input('Generate auto-tag (YYYYMonDD)? (y/n): ') == 'y':
+            if read_in('Generate auto-tag (YYYYMonDD)? (y/n): ') == 'y':
                 newtag = gen_auto_tag()
-            append_tags_resp = input('Append tags when bookmark exist? (y/n): ')
+            append_tags_resp = read_in('Append tags when bookmark exist? (y/n): ')
 
         items = []
         if filepath.endswith('.md'):
@@ -3045,7 +3178,7 @@ class BukuDb:
             items = import_rss(filepath=filepath, newtag=newtag)
         elif filepath.endswith('json'):
             if not tacit:
-                resp = input('Add parent folder names as tags? (y/n): ')
+                resp = read_in('Add parent folder names as tags? (y/n): ')
             else:
                 resp = 'y'
             add_bookmark_folder_as_tag = resp == 'y'
@@ -3074,7 +3207,7 @@ class BukuDb:
             add_parent_folder_as_tag = False
             use_nested_folder_structure = False
             if not tacit:
-                resp = input("""Add bookmark's parent folder as tag?
+                resp = read_in("""Add bookmark's parent folder as tag?
 a: add all parent folders of the bookmark
 n: don't add parent folder as tag
 (a/[n]): """)
@@ -3101,7 +3234,7 @@ n: don't add parent folder as tag
             add_parent_folder_as_tag = False
             use_nested_folder_structure = False
             if not tacit:
-                resp = input("""Add bookmark's parent folder as tag?
+                resp = read_in("""Add bookmark's parent folder as tag?
 y: add single, direct parent folder
 a: add all parent folders of the bookmark
 n: don't add parent folder as tag
@@ -3122,7 +3255,8 @@ n: don't add parent folder as tag
                 add_rec_res = self.add_rec(*item)
                 if not add_rec_res and append_tags_resp == 'y':
                     rec_id = self.get_rec_id(item[0])
-                    self.append_tag_at_index(rec_id, item[2])
+                    if rec_id is not None:
+                        self.append_tag_at_index(rec_id, item[2])
 
             self.conn.commit()
 
@@ -3263,6 +3397,7 @@ n: don't add parent folder as tag
             try:
                 self.cur.close()
                 self.conn.close()
+                self._is_closed = True
             except Exception:
                 # ignore errors here, we're closing down
                 pass
@@ -3481,11 +3616,14 @@ def convert_bookmark_set(
                 ' (DELETED)' if _old == row else '')
         return (row.title or '') + _add
 
+    def oneline_title(row):  # line-based formats can't have line breaks in the title
+        return re.sub(r'\s*[\r\n]\s*', ' ', title(row))
+
     count = 0
     out = ''
     if export_type == 'markdown':
         for row in resultset:
-            _title = title(row)
+            _title = oneline_title(row)
             out += (f'- <{row.url}>' if not _title else f'- [{_title}]({row.url})')
 
             if row.tags:
@@ -3496,7 +3634,7 @@ def convert_bookmark_set(
             count += 1
     elif export_type == 'org':
         for row in resultset:
-            _title = title(row)
+            _title = oneline_title(row)
             out += (f'* [[{row.url}]]' if not _title else f'* [[{row.url}][{_title}]]')
             out += convert_tags_to_org_mode_tags(row.tags_raw)
             count += 1
@@ -3530,7 +3668,8 @@ def convert_bookmark_set(
 
         for row in resultset:
             out += '    <entry>\n'
-            out += '        <title>' + title(row) + '</title>\n'
+            _title = html.escape(title(row)).encode('ascii', 'xmlcharrefreplace').decode('utf-8')
+            out += '        <title>%s</title>\n' % _title
             _url = html.escape(row.url).encode('ascii', 'xmlcharrefreplace').decode('utf-8')
             out += '        <link href="%s" rel="alternate" type="text/html"/>\n' % _url
             out += '        <id>%s</id>\n' % row.id
@@ -3559,10 +3698,10 @@ def convert_bookmark_set(
         for row in resultset:
             out += '        <DT><A HREF="%s" ADD_DATE="%s" LAST_MODIFIED="%s"' % (row.url, timestamp, timestamp)
             if row.tags:
-                out += ' TAGS="' + row.tags + '"'
-            out += '>{}</A>\n'.format(title(row))
+                out += ' TAGS="' + html.escape(row.tags) + '"'
+            out += '>{}</A>\n'.format(html.escape(title(row)))
             if row.desc:
-                out += '        <DD>' + row.desc + '\n'
+                out += '        <DD>' + html.escape(row.desc) + '\n'
             count += 1
 
         out += '    </DL><p>\n</DL><p>'
@@ -3696,14 +3835,18 @@ def import_rss(filepath: str, newtag: Optional[str]):
         ns = {'atom': 'http://www.w3.org/2005/Atom'}
         root = ET.fromstring(infp.read())
         for entry in root.findall('atom:entry', ns):
-            title = entry.find('atom:title', ns).text
-            url = entry.find('atom:link', ns).attrib['href']
-            tags = ','.join([tag.attrib['term'] for tag in entry.findall('atom:category', ns)])
+            link = entry.find('atom:link', ns)
+            if link is None or not link.attrib.get('href'):
+                # an entry without a usable link is not a bookmark
+                continue
+            title = entry.find('atom:title', ns)
+            url = link.attrib['href']
+            tags = ','.join([tag.attrib['term'] for tag in entry.findall('atom:category', ns) if 'term' in tag.attrib])
             if newtag is not None:
                 tags = newtag + ',' + tags
             desc = entry.find('atom:content', ns)
             desc = desc.text if desc is not None else None
-            yield (url, title, delim_wrap(tags), desc, 0, True, False)
+            yield (url, title.text if title is not None else None, delim_wrap(tags), desc, 0, True, False)
 
 def import_org(filepath: str, newtag: Optional[str]):
     """Parse bookmark org file.
@@ -3937,7 +4080,7 @@ def import_xbel(html_soup: BeautifulSoup, add_parent_folder_as_tag: bool, newtag
         title_tag = tag.title.string
 
         desc = None
-        comment_tag = tag.find_next_sibling('desc')
+        comment_tag = tag.find('desc')
 
         if comment_tag:
             desc = comment_tag.find(text=True, recursive=False)
@@ -4059,8 +4202,9 @@ def get_netloc(url):
     """Get the netloc token, or None."""
 
     try:
-        netloc = urlparse(url).netloc
-        if not netloc and not urlparse(url).scheme:
+        parsed = urlparse(url)
+        netloc = parsed.netloc
+        if not netloc and (not parsed.scheme or re.match(r'^\d+($|/)', parsed.path)):
             # Try to prepend '//' and get netloc
             netloc = urlparse('//' + url).netloc
         return netloc or None
@@ -4069,7 +4213,7 @@ def get_netloc(url):
         return None
 
 
-def is_bad_url(url):
+def is_bad_url(url, *, permit_ip=True):
     """Check if URL is malformed.
 
     .. Note:: This API is not bulletproof but works in most cases.
@@ -4078,6 +4222,8 @@ def is_bad_url(url):
     ----------
     url : str
         URL to scan.
+    permit_ip : bool
+        Determines whether IPs are permitted as hostnames (True by default).
 
     Returns
     -------
@@ -4089,14 +4235,19 @@ def is_bad_url(url):
     if not netloc:
         return True
 
-    LOGDBG('netloc: %s', netloc)
+    hostname, port = re.match(r'^(.*?)(:(\d+))?$', netloc).group(1, 3)
+    LOGDBG('netloc: %s, hostname: %s', netloc, hostname)
+
+    # valid hostnames cannot be dotted-decimals (RFC-1123)
+    if not permit_ip and all(s.isdigit() for s in hostname.split('.')):
+        return True
 
     # netloc cannot start or end with a '.'
-    if netloc.startswith('.') or netloc.endswith('.'):
+    if hostname.startswith('.') or hostname.endswith('.'):
         return True
 
     # netloc should have at least one '.'
-    return '.' not in netloc
+    return '.' not in hostname
 
 
 def is_nongeneric_url(url):
@@ -4361,7 +4512,8 @@ def network_handler(
 
 def fetch_data(
         url: str,
-        http_head: bool = False
+        http_head: bool = False,
+        permit_ip: bool = True,
 ) -> FetchResult:
     """Handle server connection and redirections.
 
@@ -4371,6 +4523,8 @@ def fetch_data(
         URL to fetch.
     http_head : bool
         If True, send only HTTP HEAD request. Default is False.
+    permit_ip : bool
+        Determines whether IPs are permitted as hostnames (True by default).
 
     Returns
     -------
@@ -4385,7 +4539,7 @@ def fetch_data(
     page_keys = ''
     exception = False
 
-    if is_nongeneric_url(url) or is_bad_url(url):
+    if is_nongeneric_url(url) or is_bad_url(url, permit_ip=permit_ip):
         return FetchResult(url, bad=True)
 
     if is_ignored_mime(url) or http_head:
@@ -4396,6 +4550,7 @@ def fetch_data(
     if not MYHEADERS:
         gen_headers()
 
+    manager = None
     try:
         manager = get_PoolManager()
 
@@ -4420,6 +4575,7 @@ def fetch_data(
                 # Remove trailing /
                 url = url[:-1]
                 resp.close()
+                time.sleep(1)
                 continue
             else:
                 page_title, page_desc, page_keys = get_data_from_page(resp)
@@ -4624,6 +4780,28 @@ def show_taglist(obj):
             print('%6d. %s (%d)' % (count, tag, dic[tag]))
             count += 1
         print()
+
+def dbs_list(dir: Optional[str] = None, current: Optional[str] = None, bdb: Optional[BukuDb] = None) -> list[DbFile]:
+    """Produces a list of DBs in specified path; can be invoked with a BukuDb instance or with a DB path.
+
+    Parameters
+    ----------
+    dir : str, optional
+        Location for databases search (falls back to bdb location, then to BukuDb.get_default_dbdir()).
+    current : str, optional
+        Filename of current database, without path (for populating is_current).
+    bdb : BukuDb instance, optional
+        A valid instance of BukuDb class. Used to extract DB dir/file if the former is not supplied.
+
+    Returns
+    -------
+    list[DbFile]
+        List of sorted DB files in specified/derived directory.
+    """
+    if not dir:
+        dir, current = bdb.db_dir_and_file if bdb else (BukuDb.get_default_dbdir(), current)
+    return sorted(DbFile.make(dir=dir, file=s, is_current=s == current)
+                  for s in os.listdir(dir) if s.endswith('.db') and os.path.isfile(os.path.join(dir, s)))
 
 
 def prompt(obj, results, noninteractive=False, deep=False, listtags=False, suggest=False, num=10, markers=False, order=['+id']):
@@ -4881,11 +5059,11 @@ def prompt(obj, results, noninteractive=False, deep=False, listtags=False, sugge
             continue
 
         if (nav+' ').startswith('DB '):
-            dbpath, dbfile = os.path.split(bdb.dbfile)
+            dbpath, dbfile = bdb.db_dir_and_file
             if nav == 'DB':
                 print(f'Available DB files (in {dbpath}):')
-                for s in sorted(s for s in os.listdir(dbpath) if s.endswith('.db')):
-                    print(('*' if s == dbfile else ' '), s.removesuffix('.db'))
+                for db in dbs_list(dbpath, dbfile):
+                    print(('*' if db.is_current else ' '), db.name)
             else:
                 s = os.path.expanduser(re.sub(r'^DB\s+', '', nav))
                 path = os.path.join(dbpath, (s if s != '~.' else BukuDb.get_default_dbdir()))  # relative to current dir
@@ -5390,6 +5568,9 @@ def read_in(msg):
         message = input(msg)
     except KeyboardInterrupt:
         print('Interrupted.')
+    except EOFError:
+        # stdin is exhausted or not interactive: decline (treat as "no")
+        pass
 
     enable_sigint_handler()
     return message
@@ -5617,6 +5798,8 @@ def edit_rec(editor, url, title_in, tags_in, desc):
             LOGDBG('Edited content written to %s', tmpfile)
 
         cmd = editor.split(' ')
+        # on Windows, subprocess only finds .exe files by itself; this also finds e.g. code.cmd
+        cmd[0] = shutil.which(cmd[0]) or cmd[0]
         cmd += (tmpfile,)
         subprocess.call(cmd)
 
@@ -6075,8 +6258,10 @@ POSITIONAL ARGUMENTS:
     --suggest            show similar tags when adding bookmarks
     --tacit              reduce verbosity, skip some confirmations
     --nostdin            do not wait for input (must be first arg)
-    --threads N          max network connections in full refresh
+    --threads N          max network connections in full refresh/check
                          default N=4, min N=1, max N=10
+    --dead               report unreachable bookmark URLs
+    --vacuum             reclaim unused database space
     -V                   check latest upstream version available
     -g, --debug          show debug information and verbose logs''')
     addarg = power_grp.add_argument
@@ -6106,6 +6291,8 @@ POSITIONAL ARGUMENTS:
     addarg('--tacit', action='store_true', help=hide)
     addarg('--nostdin', action='store_true', help=hide)
     addarg('--threads', type=int, default=4, choices=range(1, 11), help=hide)
+    addarg('--dead', dest='check_unreachable', action='store_true', help=hide)
+    addarg('--vacuum', action='store_true', help=hide)
     addarg('-V', dest='upstream', action='store_true', help=hide)
     addarg('-g', '--debug', action='store_true', help=hide)
     # Undocumented APIs
@@ -6141,7 +6328,11 @@ POSITIONAL ARGUMENTS:
         # Set colors
         if colorstr_env is not None:
             # Someone set BUKU_COLORS.
-            colorstr = colorstr_env
+            try:
+                colorstr = ExtendedArgumentParser.is_colorstr(colorstr_env)
+            except argparse.ArgumentTypeError:
+                LOGERR('Invalid BUKU_COLORS value: %s', colorstr_env)
+                colorstr = 'oKlxm'
         elif args.colorstr is not None:
             colorstr = args.colorstr
         else:
@@ -6263,6 +6454,20 @@ POSITIONAL ARGUMENTS:
         bdb = BukuDb(args.json, args.format, not args.tacit, dbfile=_db, colorize=not args.nc, default_scheme=args.default_scheme[0])
     except Exception:
         sys.exit(1)
+
+    if args.check_unreachable:
+        unreachable = bdb.check_unreachable(args.threads)
+        if unreachable:
+            for index, url, reason in unreachable:
+                print(f'Index {index}: {reason}: {url}')
+        else:
+            print('No unreachable URLs found.')
+        bdb.close_quit(0)
+
+    if args.vacuum:
+        bdb.vacuum()
+        print('Database vacuumed.')
+        bdb.close_quit(0)
 
     if args.swap:
         index1, index2 = args.swap

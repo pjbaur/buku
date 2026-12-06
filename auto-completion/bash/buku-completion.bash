@@ -51,11 +51,13 @@ _buku () {
         --tag
         --tag-error
         --tag-redirect
+        --dead
         --threads
         --title
         -u --update
         --url
         --url-redirect
+        --vacuum
         -V
         -v --version
         -w --write

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import signal
+import sys
 import unittest
 from itertools import product
 from textwrap import dedent
@@ -12,8 +13,8 @@ from urllib.parse import urlparse
 
 import pytest
 
-from buku import DELIM, FIELD_FILTER, ALL_FIELDS, SortKey, FetchResult, is_int, prep_tag_search, \
-                 print_rec_with_filter, get_netloc, extract_auth, parse_range, split_by_marker
+from buku import DELIM, FIELD_FILTER, ALL_FIELDS, SortKey, FetchResult, DbFile, is_int, prep_tag_search, \
+                 print_rec_with_filter, get_netloc, extract_auth, parse_range, split_by_marker, dbs_list
 
 
 def check_import_html_results_contains(result, expected_result):
@@ -66,10 +67,13 @@ def test_get_netloc(url, netloc):
 @pytest.mark.parametrize('url, exp_res', [
     ['http://example.com', False],
     ['example.com/#foo/bar', False],
+    ['example.com:80/#foo/bar', False],
     ['ftp://ftp.somedomain.org', False],
     ['http://examplecom.', True],   # ends with a '.'
+    ['http://examplecom.:80', True],   # ends with a '.'
     ['http://.example.com', True],  # starts with a '.'
     ['http://example.com.', True],  # ends with a '.'
+    ['http://example.com.:80', True],  # ends with a '.'
     ['about:newtab', True],
     ['chrome://version/', True],    # contains no '.'
     ['javascript:void(0.0)', True],
@@ -80,8 +84,17 @@ def test_get_netloc(url, netloc):
 def test_is_bad_url(url, exp_res):
     import buku
 
-    res = buku.is_bad_url(url)
+    res, res_noip = (buku.is_bad_url(url, permit_ip=x) for x in [True, False])
     assert res == exp_res
+    assert res_noip == exp_res
+
+@pytest.mark.parametrize('permit_ip', [True, False])
+@pytest.mark.parametrize('ip_url', ['127.0.0.1', 'http://127.0.0.1:80', 'http://127.0.0.1:5000/bookmark/'])
+def test_is_bad_url_permit_ip(ip_url, permit_ip):
+    import buku
+
+    res = buku.is_bad_url(ip_url, permit_ip=permit_ip)
+    assert res == (not permit_ip)
 
 
 @pytest.mark.parametrize(
@@ -482,6 +495,24 @@ def test_edit_rec():
         assert res == m_ptfc.return_value
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='only Windows needs help finding non-.exe editors')
+@pytest.mark.parametrize('extension', ['.cmd', '.bat'])
+def test_edit_rec_non_exe_editor_on_path(tmp_path, monkeypatch, extension):
+    """The editor is found on PATH even when it isn't an .exe, like code.cmd."""
+    import buku
+
+    editor = tmp_path / ('fake-editor' + extension)
+    editor.touch()
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+
+    with mock.patch('subprocess.call', return_value=0) as m_call:
+        res = buku.edit_rec('fake-editor', 'https://example.com', 'title', ',tag,', 'desc')
+
+    assert res is not None, f'failed to access {editor}'
+    command = m_call.call_args.args[0]
+    assert os.path.normcase(command[0]) == os.path.normcase(str(editor))
+
+
 @pytest.mark.parametrize("argv, pipeargs, isatty", list(product(["argv"], [None, []], [True, False])))
 def test_piped_input(argv, pipeargs, isatty):
     """test func."""
@@ -522,6 +553,40 @@ def test_sigint_handler(capsys):
         # assert proper error message
         assert out == ""
         assert err == "\nInterrupted.\n"
+
+
+def test_fetch_data_survives_poolmanager_failure():
+    """A malformed proxy URL (or any PoolManager construction failure) must
+    not crash with UnboundLocalError; the designed graceful fallback returns
+    FetchResult(url) so the bookmark is still added without fetched metadata."""
+    import buku
+
+    with mock.patch("buku.get_PoolManager", side_effect=ValueError("invalid proxy")):
+        res = buku.fetch_data("https://example.com/")
+    assert res == FetchResult("https://example.com/")
+
+
+def test_fetch_data_delays_before_forbidden_retry():
+    import buku
+
+    forbidden = mock.Mock(status=403)
+    success = mock.Mock(status=200)
+    success.retries.history = []
+    manager = mock.Mock()
+    manager.request.side_effect = [forbidden, success]
+
+    with mock.patch("buku.MYHEADERS", {}), \
+            mock.patch("buku.get_PoolManager", return_value=manager), \
+            mock.patch("buku.get_data_from_page", return_value=("title", "", "")), \
+            mock.patch("buku.time.sleep") as sleep:
+        result = buku.fetch_data("https://example.com/")
+
+    assert result.title == "title"
+    assert [call.args[1] for call in manager.request.call_args_list] == [
+        "https://example.com/",
+        "https://example.com",
+    ]
+    sleep.assert_called_once_with(1)
 
 
 @pytest.mark.vcr("tests/vcr_cassettes/test_fetch_data_with_url.yaml")
@@ -626,6 +691,41 @@ def test_import_rss(tmpdir, extension, newtag, exp_res):
         '</feed>\n')
     res = list(import_rss(p.strpath, newtag))
     assert res[0] == exp_res
+
+@pytest.mark.parametrize('entry_xml, exp_res', [
+    # entry without <title> is imported with no title
+    ('<entry><link href="http://example.com"/></entry>',
+     ('http://example.com', None, ',', None, 0, True, False)),
+    # <category> without a term attribute does not abort the import
+    ('<entry><title>text1</title><link href="http://example.com"/><category scheme="x"/></entry>',
+     ('http://example.com', 'text1', ',', None, 0, True, False)),
+])
+def test_import_rss_skips_malformed_entries(tmpdir, entry_xml, exp_res):
+    """Entries with missing title or category term do not crash the importer (see issue #932)."""
+    from buku import import_rss
+
+    p = tmpdir.mkdir('importrss').join('test.rss')
+    p.write(
+        '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+        '    <title>Bookmarks</title>\n'
+        '    ' + entry_xml + '\n'
+        '</feed>\n')
+    res = list(import_rss(p.strpath, None))
+    assert res == [exp_res]
+
+def test_import_rss_skips_entries_without_link(tmpdir):
+    """An entry without a usable link cannot become a bookmark (see issue #932)."""
+    from buku import import_rss
+
+    p = tmpdir.mkdir('importrss').join('test.rss')
+    p.write(
+        '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+        '    <title>Bookmarks</title>\n'
+        '    <entry><title>no link here</title></entry>\n'
+        '    <entry><title>ok</title><link href="http://example.com"/></entry>\n'
+        '</feed>\n')
+    res = list(import_rss(p.strpath, None))
+    assert res == [('http://example.com', 'ok', ',', None, 0, True, False)]
 
 @pytest.mark.parametrize('tags, newtag, exp_tags', [
     ('', None, ','), ('', 'new tag', ',new tag,'),
@@ -1061,6 +1161,56 @@ def test_convert_bookmark_set(export_type, exp_res, monkeypatch):
         assert exp_res == res["data"]
 
 
+@pytest.mark.parametrize('export_type, importer', [('markdown', 'import_md'), ('org', 'import_org')])
+def test_convert_bookmark_set_multiline_title(tmpdir, export_type, importer):
+    import buku
+
+    bms = [(1, 'http://example.com', 'line one\nline two', ',foo,', '', 0),
+           (2, 'http://example.org', 'line one\r\n  line two', ',foo,', '', 0),
+           (3, 'http://google.com', 'Google', ',foo,', '', 0)]
+    p = tmpdir.join('export')
+    p.write(buku.convert_bookmark_set(bms, export_type=export_type)['data'])
+    res = list(getattr(buku, importer)(p.strpath, None))
+    assert [x[:2] for x in res] == [  # (url, title)
+        ('http://example.com', 'line one line two'),
+        ('http://example.org', 'line one line two'),
+        ('http://google.com', 'Google'),
+    ]
+
+
+def test_import_xbel_keeps_description():
+    from bs4 import BeautifulSoup
+
+    from buku import import_xbel
+
+    xbel = ('<xbel version="1.0"><bookmark href="https://example.com/a">'
+            '<title>A page</title><desc>note about a</desc></bookmark></xbel>')
+    res = list(import_xbel(BeautifulSoup(xbel, "html.parser"), False, None))
+    assert res[0][3] == "note about a"
+
+
+def test_convert_bookmark_set_html_escapes():
+    from buku import convert_bookmark_set
+
+    bms = [(1, "https://www.google.com/search?q=a&hl=en", "<input>: A & B", ",html,", 'Use "open"', 0)]
+    res = convert_bookmark_set(bms, export_type="html")
+
+    assert 'HREF="https://www.google.com/search?q=a&hl=en"' in res["data"]
+    assert ">&lt;input&gt;: A &amp; B</A>" in res["data"]
+    assert "<DD>Use &quot;open&quot;" in res["data"]
+
+
+def test_convert_bookmark_set_rss_is_valid_xml():
+    import xml.etree.ElementTree as ET
+    from buku import convert_bookmark_set
+
+    bms = [(1, "https://example.com/a?x=1&y=2", "<input>: A & B", ",html,", "note", 0)]
+    feed = ET.fromstring(convert_bookmark_set(bms, export_type="rss")["data"])
+
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    assert feed.find("a:entry/a:title", ns).text == "<input>: A & B"
+
+
 @pytest.mark.parametrize(
     "tags,data",
     [
@@ -1146,3 +1296,25 @@ def test_SortKey():
 
     custom_order = lambda s: (SortKey(len(s), ascending=False), SortKey(s, ascending=True))
     assert sorted(['foo', 'bar', 'baz', 'quux'], key=custom_order) == ['quux', 'bar', 'baz', 'foo']
+
+
+@pytest.mark.parametrize('with_bdb', [True, False])
+@pytest.mark.parametrize('current', ['bar.db', 'bar', None])  # only 'bar.db' should match
+@pytest.mark.parametrize('dir', ['/foo/bar/baz', None])
+@mock.patch('os.path.isfile', side_effect=lambda s: not s.endswith('/poorly-named-directory.db'))
+@mock.patch('os.listdir', return_value=('foo.db', 'bar.db', 'baz.ini', 'qux', 'quux.db', 'poorly-named-directory.db'))
+@mock.patch('buku.BukuDb.get_default_dbdir', return_value='/default/dbdir/path')
+def test_dbs_list(_default_dbdir, _listdir, _is_file, with_bdb, dir, current):
+    _current, _dir = current, dir or _default_dbdir.return_value
+    valid_dbs = sorted(['foo', 'bar', 'quux'])  # ignoring files without .db extension
+    wrap = mock.Mock()
+    wrap.attach_mock(_listdir, 'os.listdir')
+    wrap.attach_mock(_default_dbdir, 'BukuDb.get_default_dbdir')
+    bdb = None if not with_bdb else mock.NonCallableMock()
+    if with_bdb:
+        bdb.db_dir_and_file = ('/custom/location/', 'foo.db')
+        if not dir:
+            _dir, _current = bdb.db_dir_and_file
+    expected = [DbFile(dir=_dir, name=s, file=f'{s}.db', is_current=_current == f'{s}.db') for s in valid_dbs]
+    assert dbs_list(dir=dir, current=current, bdb=bdb) == expected
+    assert wrap.mock_calls == ([] if dir or bdb else [mock.call.BukuDb.get_default_dbdir()]) + [mock.call.os.listdir(_dir)]

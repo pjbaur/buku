@@ -43,6 +43,33 @@ def test_version(BukuDb, piped_input, capsys):
         buku.main(['--version'])
     assert capsys.readouterr().out.splitlines() == [buku.__version__]
 
+
+def test_check_unreachable(BukuDb, bdb, capsys):
+    bdb.check_unreachable.return_value = [(2, 'https://example.com/missing', 'HTTP 404')]
+    with pytest.raises(SystemExit):
+        buku.main(['--nostdin', '--dead', '--threads', '2'])
+
+    bdb.check_unreachable.assert_called_once_with(2)
+    bdb.update_rec.assert_not_called()
+    bdb.close_quit.assert_called_once_with(0)
+    assert capsys.readouterr().out.splitlines() == [
+        'Index 2: HTTP 404: https://example.com/missing',
+    ]
+
+
+@pytest.mark.parametrize('colorstr_env', ['x', '9z9', 'oooooo', 'oxoxo'])
+def test_buku_colors_env(BukuDb, bdb, piped_input, prompt, monkeypatch, caplog, colorstr_env):
+    """An invalid BUKU_COLORS value must not crash startup (issue #938)."""
+    monkeypatch.setenv('BUKU_COLORS', colorstr_env)
+    with pytest.raises(SystemExit):
+        buku.main(['--nostdin'])
+
+    if colorstr_env == 'oxoxo':  # valid: no error, colors applied
+        assert 'Invalid BUKU_COLORS value' not in caplog.text
+    else:  # invalid: clean error message, default colors used
+        assert 'Invalid BUKU_COLORS value: ' + colorstr_env in caplog.text
+
+
 def test_usage(BukuDb, piped_input, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         buku.main(['--unknown'], program_name='buku')
@@ -329,3 +356,10 @@ def test_custom_db(_BukuCrypt, BukuDb, stdin, db, action):
                       mock.call.bdb.print_rec(None, order=[])]
         calls += [mock.call.bdb.close_quit(0)]
     assert wrap.mock_calls == calls
+
+
+def test_vacuum(BukuDb, bdb):
+    with pytest.raises(SystemExit):
+        buku.main(['--nostdin', '--vacuum'])
+    bdb.vacuum.assert_called_once_with()
+    bdb.close_quit.assert_called_once_with(0)
