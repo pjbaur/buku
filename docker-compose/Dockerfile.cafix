@@ -1,0 +1,7 @@
+# eMudhra CA compromise (2026-11-05): upstream bukuserver/bukuserver (Alpine 3.22,
+# built 2026-03) still trusts the compromised emSign roots. Upgrade ca-certificates.
+# Rollback: remove the "build:" and "image:" lines for bukuserver from
+# docker-compose.override.yml and run `docker compose up -d`.
+FROM bukuserver/bukuserver:latest
+USER root
+RUN apk upgrade --no-cache ca-certificates

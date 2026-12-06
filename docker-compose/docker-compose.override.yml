@@ -6,3 +6,8 @@ services:
       - "8091:80"
     volumes:
       - ./nginx.local.conf:/etc/nginx/conf.d/nginx.conf:ro
+  bukuserver:
+    build:
+      context: .
+      dockerfile: Dockerfile.cafix
+    image: bukuserver-cafix:20261105
